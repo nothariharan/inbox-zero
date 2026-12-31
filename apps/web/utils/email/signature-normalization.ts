@@ -1,4 +1,8 @@
 import { load, type CheerioAPI } from "cheerio";
+import {
+  QUOTE_CONTAINER_SELECTOR,
+  QUOTE_HEADER_SELECTOR,
+} from "./quote-selectors";
 import type { ParsedMessage } from "@/utils/types";
 
 const SIGNATURE_SELECTORS = [
@@ -9,8 +13,11 @@ const SIGNATURE_SELECTORS = [
   "[id^='signature']",
 ];
 
+// Cheerio lacks browser CSS normalization. Treat a Word divider with
+// formatted header fields as a quote even when the exact CSS varies.
+const OUTLOOK_DIVIDER_SELECTOR = '.WordSection1 div[style*="border-top" i]';
+
 const PLAIN_TEXT_SIGNATURE_DELIMITER = /\r?\n-- ?\r?\n/;
-const QUOTE_SELECTORS = "blockquote, .gmail_quote";
 
 export function stripProviderSignatureHtml(html: string): string {
   if (!html) return html;
@@ -50,12 +57,60 @@ export function getOwnSignatureHtml(html: string): string {
   const selector = SIGNATURE_SELECTORS.filter(
     (item) => item !== ".gmail_signature_prefix",
   ).join(", ");
-  const signature = $(selector)
-    .filter(
-      (_index, element) =>
-        $(element).parents(`${selector}, ${QUOTE_SELECTORS}`).length === 0,
-    )
+  $(`.gmail_quote, ${QUOTE_CONTAINER_SELECTOR}`).remove();
+
+  // Outlook's WordSection1 ancestor can be outside the signature wrapper.
+  const desktopHeaders = $.root()
+    .find(OUTLOOK_DIVIDER_SELECTOR)
+    .filter((_index, divider) => {
+      const block = $(divider);
+      const paragraph = block.find("p.MsoNormal").first();
+      const labels = paragraph.find("b");
+      if (!labels.length || !paragraph.find("br").length) return false;
+
+      // A signature often starts with a bold name and a line break.
+      // Require multiple fields there, even on a bordered inner wrapper.
+      if (block.closest(selector).length) return labels.length >= 2;
+
+      // Outside the signature, a single field can introduce a reply.
+      // Check label punctuation without relying on translated field names.
+      return labels.length >= 2 || /[:：]$/.test(labels.first().text().trim());
+    });
+  const headers = $.root().find(QUOTE_HEADER_SELECTOR).add(desktopHeaders);
+  const signature = $.root()
+    .find(`${selector}, blockquote`)
+    .add(headers)
     .first();
+  if (!signature.length || signature.is("blockquote") || signature.is(headers))
+    return "";
+
+  // A plain blockquote can style the signature. Walk up from nested markers
+  // once per ancestor to remove only quotes containing a separate signature.
+  const root = signature.get(0);
+  const visited = new Set<object>();
+  signature
+    .find(selector)
+    .add(signature.find(headers))
+    .each((_index, marker) => {
+      let node: typeof marker | null = marker;
+      while (node && node !== root && !visited.has(node)) {
+        visited.add(node);
+        const parent: typeof marker.parent = node.parent;
+        if (node.name === "blockquote") $(node).remove();
+        node = parent?.type === "tag" ? parent : null;
+      }
+    });
+
+  // A reply header can share a wrapper with the sender's signature.
+  const header = signature.find(headers).first();
+  let current = header;
+  while (current.length && !current.is(signature)) {
+    const parent = current.parent();
+    const siblings = parent.contents();
+    siblings.slice(siblings.index(current) + 1).remove();
+    if (current.is(header) || !current.contents().length) current.remove();
+    current = parent;
+  }
 
   return signature.html()?.trim() ?? "";
 }
